@@ -1,0 +1,27 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - run: cargo test --locked
+      - run: cargo build --release --locked --target x86_64-unknown-linux-musl
+      - run: |
+          cp target/x86_64-unknown-linux-musl/release/h2i h2i-x86_64-linux
+          sha256sum h2i-x86_64-linux > h2i-x86_64-linux.sha256
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            h2i-x86_64-linux
+            h2i-x86_64-linux.sha256

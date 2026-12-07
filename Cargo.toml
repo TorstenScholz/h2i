@@ -1,0 +1,29 @@
+[package]
+name = "h2i"
+version = "2.0.0"
+edition = "2021"
+description = "Pulls data from a Homematic CCU via XML-API and writes it into InfluxDB"
+authors = ["Torsten Scholz (exolon)"]
+license = "GPL-3.0-only"
+repository = "https://github.com/TorstenScholz/h2i"
+readme = "README.md"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+quick-xml = "0.42"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+# Without TLS: CCU and InfluxDB are reached over plain HTTP in the LAN.
+ureq = { version = "2", default-features = false }
+
+# Smaller debug binary: the end-to-end tests copy it during setup.
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

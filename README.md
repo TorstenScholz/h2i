@@ -1,87 +1,150 @@
 # h2i
-Pull data from homematic ccu via xmlapi and stores them inside a time series database like influxdb.
+**Homematic to InfluxDB** – pulls the current values of your Homematic devices from the CCU via the XML-API add-on and writes them into InfluxDB (1.x, 2.x or 3.x).
+
+Since version 2.0 h2i is a single static binary written in Rust. It needs no other tools on the system. The shell version is kept in `legacy/` and under the tag `v1.2.2`.
+
+## Features
+* One run takes well under a second for a typical installation (the CCU's response time dominates).
+* Devices are selected by name, so re-paired devices keep working.
+* One InfluxDB point per device with typed fields (`temp`, `set_temp`, `valve`, `lowbat`, …).
+* Tags derived from the device name, e.g. `HKT-1OG-Office` → `kind=HKT`, `floor=1OG`, `room=Office`.
+* A missing device is reported as a warning and does not stop the run. Errors from CCU or InfluxDB give a non-zero exit code.
+* Built-in setup: installs the binary, writes a config listing all CCU devices and adds a cron entry.
+
+## Requirements
+* Homematic CCU with the add-on **XML-API**.
+* InfluxDB 1.x, 2.x or 3.x (Core or Enterprise).
+* Linux x86_64 (other platforms: build from source).
 
 ## Install
-Pre requirements are the following Linux tools: `xmllint`, `curl`, `awk`, `cut` and `sed`. 
+1. Download `h2i-x86_64-linux` from the [releases](https://github.com/TorstenScholz/h2i/releases), or build it yourself (see below).
+2. Run the setup as root:
+   ```
+   chmod +x h2i-x86_64-linux
+   sudo ./h2i-x86_64-linux setup
+   ```
+   The setup asks for the address of the CCU and then
+   1. creates the system user `h2i` (no login, no home directory),
+   2. copies the binary to `/usr/local/bin/h2i`,
+   3. writes `/etc/h2i/h2i.toml` (owner `root:h2i`, mode 640) with **all devices of your CCU, commented out**,
+   4. writes `/etc/cron.d/h2i` with a **commented out** entry that runs every minute as user `h2i`.
+3. Edit `/etc/h2i/h2i.toml`: set up the InfluxDB section and uncomment the devices you want.
+4. Test: `sudo -u h2i h2i pull --dry-run`
+5. Activate the line in `/etc/cron.d/h2i`.
 
-Easy and strait forward. Just 3 steps are needed:
-1. Download and unpack the zip file or clone the git repository.
-2. Edit the settings section of h2i file with you desired program editor.
-3. Move the h2i file to /usr/local/bin.
-
-Now h2i is ready to use.
-
-You can use the folowing short script to call h2i every minute from cron. Just place the follwing script at /etc/cron.d/h2i. Don't forget to replace [user] with the user name you want to run the script with.
-
-<pre>
-SHELL=/bin/bash
-PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
-* * * * * [user] /usr/local/bin/h2i pull >/dev/null 2>&1
-</pre>
+`h2i pull` checks on every interactive call whether binary, config and cron entry are installed, and offers the setup if something is missing. Use `--no-setup` to skip the check. `get-devices`, `setup` and `version` never check, and calls from cron are never interactive.
 
 ## Use
 <pre>
-Usage:  
-  h2i [command] [option]  
+Usage: h2i [OPTIONS] &lt;COMMAND&gt;
 
-Available Commands:  
-  version, -v, --version     - Print version information  
-  help, -h, --help           - Print this help message  
-  pull, -p, --pull           - Gets values from given device ids  
+Commands:
+  pull, -p, --pull                Pull values of the enabled devices and write them to InfluxDB
+  get-devices, -g, --get-devices  List all devices available on the CCU
+  setup, --setup                  Install binary, config and cron entry
+  version                         Print version
 
-Available Options:  
-  debug, -d, --debug         - Enables Debug informations  
+Options:
+  -c, --config &lt;FILE&gt;      Config file [default: /etc/h2i/h2i.toml]
+      --ccu &lt;ADDRESS&gt;      CCU host name, IP or URL of statelist.cgi (overrides the config)
+      --no-setup           Don't check the installation, never offer the setup
+
+pull:
+  -n, --dry-run            Print the line protocol instead of writing it (alias: --debug)
+  -v, --verbose            Print a summary
+
+get-devices:
+  -a, --all                Also show all datapoints of every device
 </pre>
 
-## Device list
-Getting the device list of your devices can be done by the following comand line. In further versions of h2i I will build in the `list` command for this.
+`h2i --get-devices` shows all devices with ise_id, serial, whether they are enabled and their current values. It works without a config: `h2i --get-devices --ccu homematic`.
 
-`curl -s http://homematic/addons/xmlapi/statelist.cgi | xmllint --xpath //device > devices.xml -`
+## Configuration
+The config file is TOML. The setup writes a commented default; the main sections:
 
-In the `settings` chapter of h2i you need to set the list_of_ids in the following format:
+| Section | Purpose |
+|---|---|
+| `[ccu]` | `url` of statelist.cgi, `name` (stored as tag `ccu`), `timeout` |
+| `[influxdb]` | `version` 1, 2 or 3, `url`, `measurement`; v1: `database`, `retention_policy`, `username`, `password`; v2: `org`, `bucket`, `token`; v3: `database`, `token` |
+| `[tags]` | `pattern`: regular expression on the device name, named groups become tags |
+| `[datapoints]` | CCU datapoint type → InfluxDB field and type, e.g. `ACTUAL_TEMPERATURE = { field = "temp", type = "float" }` |
+| `[devices]` | `enabled`: list of device names to pull |
+
+If a device has several datapoints mapped to the same field, the first one wins. Datapoints not listed in `[datapoints]` are ignored.
+
+### InfluxDB versions
+| Version | Endpoint | Authentication |
+|---|---|---|
+| 1 | `/write?db=…` | `username` / `password` (optional, HTTP basic authentication) |
+| 2 | `/api/v2/write?org=…&bucket=…` | `token` (`Authorization: Token …`) |
+| 3 | `/api/v3/write_lp?db=…` | `token` (`Authorization: Bearer …`) |
+
+Example for InfluxDB 3 (Core or Enterprise, default port 8181):
 <pre>
-FORMAT: ise_id,type1,type2,type3,...
-
-EXAMPLE: 
-6456,SET_TEMPERATURE,ACTUAL_TEMPERATURE,VALVE_STATE,BATTERY_STATE
-2469,SET_TEMPERATURE,ACTUAL_TEMPERATURE,VALVE_STATE,BATTERY_STATE,LOWBAT
-3564,ENERGY_COUNTER,POWER,CURRENT,VOLTAGE,FREQUENCY,STATE
-7846,ACTUAL_TEMPERATURE,HUMIDITY,ILLUMINATION,RAIN_COUNTER,SUNSHINEDURATION,WIND_DIR,WIND_DIR_RANGE,WIND_SPEED,LOW_BAT
-6185,STATE,LOWBAT
+[influxdb]
+version = 3
+url = "http://localhost:8181"
+database = "homematic"
+token = "apiv3_..."
 </pre>
+Create the token with `influxdb3 create token --admin` (or a token with write permission on the database). InfluxDB 3 creates the database on the first write.
 
-## Influxdb
-Setting up the h2i database in influxdb can be done with the follwing command.
+The default ports differ: 8086 for InfluxDB 1.x and 2.x, 8181 for InfluxDB 3. The generated config uses 8086, so change the port when you switch to `version = 3`. If the port does not match the version, the error message says so.
 
-`$ curl --user admin:password -XPOST 'http://localhost:8086/query' --data-urlencode 'q=CREATE DATABASE "h2i"'`
-
-For every defined type of the given device id the following informations are stored inside the influxdb.
+## Data in InfluxDB
+One point per device and run:
 <pre>
-EXAMPLE:
-homematic=ccu1,
-channel=1,
-ise_id=7873,
-name=WS-Garten-Wetterstation,
-serial=00185F298DB5BB,
-type=ACTUAL_TEMPERATURE
-value=6.000
+homematic,ccu=ccu1,device=HKT-1OG-Office,floor=1OG,kind=HKT,room=Office,serial=LEQ1200379 unreach=0i,lowbat=0i,battery_v=2.7,valve=0,temp=17.1,set_temp=12 1796499210
 </pre>
+
+Setting up the database for InfluxDB 1.x (2.x: create a bucket, 3.x: created automatically):
+
+`curl --user admin:password -XPOST 'http://localhost:8086/query' --data-urlencode 'q=CREATE DATABASE "homematic"'`
 
 ## Visualisation
-In grafana you can use the group by option to get all values of one type into on graph with just one db query.  
+In Grafana one query shows a value for all rooms:
 
-`SELECT mean("value") FROM "homematic=ccu1" WHERE ("type" = 'ACTUAL_TEMPERATURE') AND $timeFilter GROUP BY time($__interval), "name" fill(null)`
+`SELECT mean("temp") FROM "homematic" WHERE "kind" = 'HKT' AND $timeFilter GROUP BY time($__interval), "floor", "room" fill(null)`
 
 ![h2i grafana query mit group by option](doc/h2i_grafana_query.png)
 
-## ToDo
-* Add `list` command for getting and showing available device ids and types.
-* Use GNU parallel to speed up the parsing process if avaiable.
-* Outsource settings and list of id's into a separate file.
-* Add `install` and `update` command.
-* Add option for `silent-run` and `dry-run`.
+The screenshot still shows the data layout of version 1.x.
+
+## Build
+<pre>
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --target x86_64-unknown-linux-musl
+</pre>
+The binary is `target/x86_64-unknown-linux-musl/release/h2i`. Pushing a tag `v*` builds a release on GitHub (`.github/workflows/release.yml`).
+
+## Tests
+`cargo test` runs unit tests and end-to-end tests (`tests/cli.rs`). The end-to-end tests start the binary against a fake CCU and a fake InfluxDB on localhost; they need no network and install nothing (the setup is tested with a temporary install root).
+
+## Security
+* Data from the CCU is treated as untrusted: device names are escaped for line protocol (including backslashes and control characters), written into the config only as escaped TOML strings, and printed to terminal and log without control characters.
+* The XML parser does not resolve external entities or DTD entities (no XXE, no entity expansion). Downloads are limited to 64 MiB, all requests have a timeout.
+* Credentials are only sent in the `Authorization` header, never in the URL. URLs in messages are shown without user name and password. Writes to InfluxDB do not follow redirects.
+* The config is created with mode 640 (`root:h2i`); h2i warns if a config with credentials is readable by all users.
+* The cron job runs as the unprivileged system user `h2i`.
+* The setup creates files with `O_EXCL` and replaces the binary by rename, so planted symlinks are not followed.
+* This build has no TLS support: use it only in a trusted network (CCU and InfluxDB on the LAN or localhost).
+
+## Migrating from 1.x
+* The measurement is now `homematic` instead of `homematic=ccu1`, with one field per value instead of `value` plus tag `type`. Old data stays in the old measurement; Grafana queries need to be adapted.
+* Devices are configured by name instead of ise_id. `h2i --get-devices` lists them.
+* Settings move from the script into `/etc/h2i/h2i.toml`.
 
 ## Changelog
+2.0.0
+* Rewrite in Rust: a single static binary, no xmllint/curl/awk/sed needed.
+* The state list is parsed once per run (1.x started xmllint about eight times per value).
+* New data layout: one point per device, typed fields, tags from the device name.
+* Devices are selected by name; missing devices only cause a warning.
+* Config file `/etc/h2i/h2i.toml`, InfluxDB 1.x, 2.x and 3.x (token authentication for 2.x and 3.x).
+* New: `get-devices`, `setup`, `--dry-run`.
+* Setup creates the system user `h2i`; the cron job no longer runs as root.
+* Default database `homematic`.
+
 1.2.2
 * Add settings section.
 * Update README with install an use info.
@@ -104,7 +167,7 @@ In grafana you can use the group by option to get all values of one type into on
 Torsten Scholz (exolon)
 
 ## Licence
-GNU LGPLv3
+GNU GPLv3, see [LICENSE](LICENSE).
 
 ## Disclaimer
-You use this project at your own risk. This is not a solution that should be used in productive environments, but this code and guide could give you a quick start for your own experiments. Please keep also in mind that there are currently some security features missing.
+You use this project at your own risk. This is not a solution that should be used in productive environments, but this code and guide could give you a quick start for your own experiments.
