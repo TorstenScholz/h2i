@@ -205,6 +205,8 @@ fn make_config(dir: &TempDir, ccu: &str, influx: &str, edits: &[(&str, &str)]) -
         "url = \"http://localhost:8086\"",
         &format!("url = \"{influx}\""),
     );
+    // Off by default; the duty cycle tests switch it on with their own ports.
+    text = text.replace("duty_cycle = true", "duty_cycle = false");
     for (from, to) in edits {
         assert!(text.contains(from), "config does not contain {from:?}");
         text = text.replace(from, to);
@@ -317,12 +319,367 @@ fn get_devices_sanitizes_terminal_output() {
         !o.stdout.contains(&0x1b),
         "ANSI escape reached the terminal"
     );
+    // Device table: header and one device, up to the interface section.
     assert_eq!(
-        stdout(&o).lines().count(),
+        stdout(&o).lines().take_while(|l| !l.is_empty()).count(),
         2,
         "line break from CCU data: {}",
         stdout(&o)
     );
+}
+
+// ---------------------------------------------------------------------------
+// duty cycle (XML-RPC)
+
+/// Answers of the interface processes, as captured from a CCU3.
+const RPC_BIDCOS: &str = "<?xml version=\"1.0\" encoding=\"iso-8859-1\"?>\n\
+    <methodResponse><params><param>\n\
+    \t<value><array><data><value><struct>\
+    <member><name>ADDRESS</name><value>NEQ0230214</value></member>\
+    <member><name>CONNECTED</name><value><boolean>1</boolean></value></member>\
+    <member><name>DEFAULT</name><value><boolean>1</boolean></value></member>\
+    <member><name>DESCRIPTION</name><value></value></member>\
+    <member><name>DUTY_CYCLE</name><value><i4>10</i4></value></member>\
+    <member><name>FIRMWARE_VERSION</name><value>2.8.6</value></member>\
+    <member><name>TYPE</name><value>CCU2</value></member>\
+    </struct></value></data></array></value>\n\
+    </param></params></methodResponse>\n";
+
+const RPC_HMIP: &str =
+    "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><methodResponse><params><param>\
+    <value><array><data><value><struct>\
+    <member><name>ADDRESS</name><value>3014F711A061A7D5698CEB46</value></member>\
+    <member><name>CONNECTED</name><value><boolean>1</boolean></value></member>\
+    <member><name>TYPE</name><value>HMIP_CCU2</value></member>\
+    <member><name>DUTY_CYCLE</name><value><i4>11</i4></value></member>\
+    </struct></value></data></array></value></param></params></methodResponse>";
+
+const RPC_FAULT: &str = "<?xml version=\"1.0\" encoding=\"iso-8859-1\"?>\n<methodResponse><fault>\
+    <value><struct><member><name>faultCode</name><value><i4>-1</i4></value></member>\
+    <member><name>faultString</name><value>noSuchMethod: unknown method name</value></member>\
+    </struct></value></fault></methodResponse>";
+
+fn rpc_answer(xml: &str) -> Response {
+    ok(xml.as_bytes().to_vec())
+}
+
+fn port_of(url: &str) -> u16 {
+    url.rsplit(':').next().unwrap().parse().unwrap()
+}
+
+/// Config edits: duty cycle on, with the given ports.
+fn duty_cycle_on(ports: &[u16]) -> [(&'static str, String); 2] {
+    let list: Vec<String> = ports.iter().map(u16::to_string).collect();
+    [
+        ("duty_cycle = false", "duty_cycle = true".to_string()),
+        (
+            "rpc_ports = [2001, 2010]",
+            format!("rpc_ports = [{}]", list.join(", ")),
+        ),
+    ]
+}
+
+fn edits<'a>(
+    extra: &'a [(&'static str, String)],
+    more: &[(&'a str, &'a str)],
+) -> Vec<(&'a str, &'a str)> {
+    let mut v: Vec<(&str, &str)> = extra.iter().map(|(a, b)| (*a, b.as_str())).collect();
+    v.extend_from_slice(more);
+    v
+}
+
+#[test]
+fn pull_writes_the_duty_cycle_of_all_interfaces() {
+    let dir = TempDir::new();
+    let setup_ccu = serve(vec![ok(statelist())]);
+    let influx = serve(vec![status(204, "")]);
+    let bidcos = serve(vec![rpc_answer(RPC_BIDCOS)]);
+    let hmip = serve(vec![rpc_answer(RPC_HMIP)]);
+    let (pb, ph) = (port_of(&bidcos.url), port_of(&hmip.url));
+    let on = duty_cycle_on(&[pb, ph]);
+    let cfg = make_config(
+        &dir,
+        &setup_ccu.url,
+        &influx.url,
+        &edits(&on, &[ENABLE_ALL]),
+    );
+    let ccu = serve(vec![ok(statelist())]);
+    let o = h2i(&[
+        "pull",
+        "-v",
+        "-c",
+        cfg.to_str().unwrap(),
+        "--ccu",
+        &format!("{}/s.cgi", ccu.url),
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("2 devices, 6 values, 2 interfaces"),
+        "{}",
+        stderr(&o)
+    );
+
+    for server in [&bidcos, &hmip] {
+        let req = server
+            .requests
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(req.path, "/");
+        assert_eq!(req.header("content-type"), Some("text/xml"));
+        assert!(req
+            .body
+            .contains("<methodName>listBidcosInterfaces</methodName>"));
+    }
+
+    let req = influx
+        .requests
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    let lines: Vec<&str> = req.body.lines().collect();
+    assert_eq!(lines.len(), 4, "{}", req.body);
+    assert!(lines[0].starts_with("homematic,ccu=ccu1,device=HKT-1OG-Büro,"));
+    assert!(
+        lines[2].starts_with(&format!(
+            "homematic_ccu,address=NEQ0230214,ccu=ccu1,interface=port-{pb},type=CCU2 \
+         duty_cycle=10i,connected=1i "
+        )),
+        "{}",
+        lines[2]
+    );
+    assert!(
+        lines[3].starts_with(&format!(
+            "homematic_ccu,address=3014F711A061A7D5698CEB46,ccu=ccu1,interface=port-{ph},\
+         type=HMIP_CCU2 duty_cycle=11i,connected=1i "
+        )),
+        "{}",
+        lines[3]
+    );
+}
+
+#[test]
+fn pull_writes_devices_when_interfaces_fail() {
+    let dir = TempDir::new();
+    let setup_ccu = serve(vec![ok(statelist())]);
+    let influx = serve(vec![status(204, "")]);
+    let fault = serve(vec![rpc_answer(RPC_FAULT)]);
+    let elsewhere = serve(vec![rpc_answer(RPC_BIDCOS)]);
+    let redirect = serve(vec![(
+        302,
+        Vec::new(),
+        vec![("Location", format!("{}/", elsewhere.url))],
+    )]);
+    let broken = serve(vec![ok(b"<html>no</html>".to_vec())]);
+    let closed = port_of(&closed_port_url());
+    let on = duty_cycle_on(&[
+        closed,
+        port_of(&fault.url),
+        port_of(&redirect.url),
+        port_of(&broken.url),
+    ]);
+    let cfg = make_config(
+        &dir,
+        &setup_ccu.url,
+        &influx.url,
+        &edits(&on, &[ENABLE_ALL]),
+    );
+    let ccu = serve(vec![ok(statelist())]);
+    // Credentials in the CCU URL must not show up in any warning.
+    let ccu_url = ccu.url.replace("http://", "http://admin:geheim@");
+    let o = h2i(&[
+        "pull",
+        "-c",
+        cfg.to_str().unwrap(),
+        "--ccu",
+        &format!("{ccu_url}/s.cgi"),
+    ]);
+    let err = stderr(&o);
+    assert!(o.status.success(), "{err}");
+    assert_eq!(
+        err.matches("h2i: warning: duty cycle of port-").count(),
+        4,
+        "{err}"
+    );
+    assert!(err.contains("XML-RPC not reachable"), "{err}");
+    assert!(err.contains("XML-RPC fault -1: noSuchMethod"), "{err}");
+    assert!(
+        err.contains("HTTP 302 (redirects are not followed)"),
+        "{err}"
+    );
+    assert!(err.contains("invalid XML-RPC response"), "{err}");
+    assert!(!err.contains("geheim"), "{err}");
+    assert!(
+        elsewhere
+            .requests
+            .recv_timeout(Duration::from_millis(500))
+            .is_err(),
+        "the redirect was followed"
+    );
+
+    let req = influx
+        .requests
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(req.body.lines().count(), 2, "devices are written anyway");
+    assert!(!req.body.contains("homematic_ccu"));
+}
+
+#[test]
+fn hostile_interface_data_produces_valid_lines() {
+    let dir = TempDir::new();
+    let setup_ccu = serve(vec![ok(statelist())]);
+    let evil = "evil x,a=b\\ &#27;[31m&#10;homematic,device=fake temp=1 1";
+    let rpc = serve(vec![rpc_answer(&format!(
+        "<methodResponse><params><param><value><array><data><value><struct>\
+         <member><name>ADDRESS</name><value>{evil}</value></member>\
+         <member><name>TYPE</name><value>{evil}</value></member>\
+         <member><name>DUTY_CYCLE</name><value><i4>7</i4></value></member>\
+         </struct></value></data></array></value></param></params></methodResponse>"
+    ))]);
+    let on = duty_cycle_on(&[port_of(&rpc.url)]);
+    let cfg = make_config(
+        &dir,
+        &setup_ccu.url,
+        &closed_port_url(),
+        &edits(&on, &[ENABLE_ALL]),
+    );
+    let ccu = serve(vec![ok(statelist())]);
+    let o = h2i(&[
+        "pull",
+        "--dry-run",
+        "-c",
+        cfg.to_str().unwrap(),
+        "--ccu",
+        &format!("{}/s.cgi", ccu.url),
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert_eq!(out.lines().count(), 3, "line break injected: {out}");
+    assert!(!out.contains('\u{1b}'));
+    let line = out.lines().last().unwrap();
+    assert!(
+        line.starts_with("homematic_ccu,address=evil\\ x\\,a\\=b\\\\\\ \\ [31m\\ homematic\\,"),
+        "{line}"
+    );
+    assert!(line.contains(" duty_cycle=7i "), "{line}");
+}
+
+#[test]
+fn get_devices_shows_the_duty_cycle() {
+    let dir = TempDir::new();
+    let setup_ccu = serve(vec![ok(statelist())]);
+    let bidcos = serve(vec![rpc_answer(RPC_BIDCOS)]);
+    let on = duty_cycle_on(&[port_of(&bidcos.url), port_of(&closed_port_url())]);
+    let cfg = make_config(&dir, &setup_ccu.url, "http://127.0.0.1:1", &edits(&on, &[]));
+    let ccu = serve(vec![ok(statelist())]);
+    let o = h2i(&[
+        "-g",
+        "-c",
+        cfg.to_str().unwrap(),
+        "--ccu",
+        &format!("{}/s.cgi", ccu.url),
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("DUTY_CYCLE"), "{out}");
+    let row = out.lines().find(|l| l.contains("NEQ0230214")).unwrap();
+    assert!(
+        row.contains("CCU2") && row.contains("yes") && row.ends_with("10 %"),
+        "{row}"
+    );
+    assert!(
+        stderr(&o).contains("XML-RPC not reachable"),
+        "{}",
+        stderr(&o)
+    );
+}
+
+#[test]
+fn get_devices_sanitizes_interface_data() {
+    let dir = TempDir::new();
+    let setup_ccu = serve(vec![ok(statelist())]);
+    let evil = "a&#27;[31mb&#10;c";
+    let rpc = serve(vec![rpc_answer(&format!(
+        "<methodResponse><params><param><value><array><data><value><struct>\
+         <member><name>ADDRESS</name><value>{evil}</value></member>\
+         <member><name>TYPE</name><value>{evil}</value></member>\
+         <member><name>DUTY_CYCLE</name><value><i4>7</i4></value></member>\
+         </struct></value></data></array></value></param></params></methodResponse>"
+    ))]);
+    let on = duty_cycle_on(&[port_of(&rpc.url)]);
+    let cfg = make_config(&dir, &setup_ccu.url, "http://127.0.0.1:1", &edits(&on, &[]));
+    let ccu = serve(vec![ok(statelist())]);
+    let o = h2i(&[
+        "-g",
+        "-c",
+        cfg.to_str().unwrap(),
+        "--ccu",
+        &format!("{}/s.cgi", ccu.url),
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(
+        !o.stdout.contains(&0x1b),
+        "ANSI escape reached the terminal"
+    );
+    let out = stdout(&o);
+    let section: Vec<&str> = out.split("\n\n").nth(1).unwrap().lines().collect();
+    assert_eq!(section.len(), 2, "line break from interface data: {out}");
+    assert!(section[1].starts_with("port-"), "{}", section[1]);
+    assert!(section[1].contains("a?[31mb?c"), "{}", section[1]);
+}
+
+#[test]
+fn oversized_xml_rpc_answers_are_cut_off() {
+    let dir = TempDir::new();
+    let setup_ccu = serve(vec![ok(statelist())]);
+    // A valid answer that is larger than the 1 MiB limit.
+    let filler = "x".repeat(2 * 1024 * 1024);
+    let rpc = serve(vec![rpc_answer(&format!(
+        "<methodResponse><params><param><value><array><data><value><struct>\
+         <member><name>DESCRIPTION</name><value>{filler}</value></member>\
+         <member><name>DUTY_CYCLE</name><value><i4>7</i4></value></member>\
+         </struct></value></data></array></value></param></params></methodResponse>"
+    ))]);
+    let on = duty_cycle_on(&[port_of(&rpc.url)]);
+    let cfg = make_config(
+        &dir,
+        &setup_ccu.url,
+        &closed_port_url(),
+        &edits(&on, &[ENABLE_ALL]),
+    );
+    let ccu = serve(vec![ok(statelist())]);
+    let o = h2i(&[
+        "pull",
+        "--dry-run",
+        "-c",
+        cfg.to_str().unwrap(),
+        "--ccu",
+        &format!("{}/s.cgi", ccu.url),
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("invalid XML-RPC response"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(!stdout(&o).contains("homematic_ccu"));
+}
+
+#[test]
+fn get_devices_without_duty_cycle_skips_xml_rpc() {
+    let dir = TempDir::new();
+    let setup_ccu = serve(vec![ok(statelist())]);
+    let cfg = make_config(&dir, &setup_ccu.url, "http://127.0.0.1:1", &[]);
+    let ccu = serve(vec![ok(statelist())]);
+    let o = h2i(&[
+        "-g",
+        "-c",
+        cfg.to_str().unwrap(),
+        "--ccu",
+        &format!("{}/s.cgi", ccu.url),
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(!stdout(&o).contains("DUTY_CYCLE"));
+    assert!(!stderr(&o).contains("XML-RPC"));
 }
 
 // ---------------------------------------------------------------------------

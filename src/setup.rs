@@ -396,6 +396,10 @@ pub fn config_template(url: &str, devices: &[Device], ccu_error: Option<&str>) -
          name = \"ccu1\"\n\
          # Timeout in seconds (1 to 55)\n\
          timeout = 10\n\
+         # Duty cycle of the radio interfaces via XML-RPC, written to \"<measurement>_ccu\"\n\
+         duty_cycle = true\n\
+         # XML-RPC ports: 2001 = BidCos-RF, 2010 = HmIP-RF (remove the one the CCU does not have)\n\
+         rpc_ports = [2001, 2010]\n\
          \n\
          [influxdb]\n\
          # Major version of InfluxDB: 1, 2 or 3\n\
@@ -467,7 +471,7 @@ pub fn config_template(url: &str, devices: &[Device], ccu_error: Option<&str>) -
             let fields = influx::fields(d, &map)
                 .into_iter()
                 .map(|(f, _)| f)
-                .filter(|f| f != "unreach")
+                .filter(|f| f != "unreach" && f != "duty_cycle_limit")
                 .collect();
             (toml_string(&d.name), d, fields)
         })
@@ -556,14 +560,17 @@ mod tests {
                 "HKT-EG-Bad",
                 "BidCos-RF",
                 "LEQ1",
-                &["ACTUAL_TEMPERATURE", "UNREACH"],
+                &["ACTUAL_TEMPERATURE", "UNREACH", "DUTYCYCLE"],
             ),
             device("CCU", "BidCos-RF", "BidCoS-RF", &[]),
         ];
         let t = config_template("http://ccu", &devices, None);
         assert!(t.contains("# --- devices with values ---"));
         assert!(t.contains("  # \"HKT-EG-Bad\","));
-        assert!(t.contains("LEQ1  temp"));
+        assert!(
+            t.contains("LEQ1  temp\n"),
+            "status flags are not listed as values"
+        );
         assert!(
             t.contains("For InfluxDB 3 set version = 3 AND change the port below to 8181"),
             "the template must point out the InfluxDB 3 port"
@@ -637,13 +644,15 @@ mod tests {
 
     #[test]
     fn looks_up_ids() {
-        let dir = std::env::temp_dir().join(format!("h2i-ids-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("group");
+        // A file instead of a directory: nothing is left behind if an assertion fails.
+        let file = std::env::temp_dir().join(format!("h2i-ids-{}", std::process::id()));
         fs::write(&file, "root:x:0:\nh2ix:x:5:\nh2i:x:997:\nbad\n").unwrap();
-        assert_eq!(lookup_id(&file, "h2i"), Some(997));
-        assert_eq!(lookup_id(&file, "root"), Some(0));
-        assert_eq!(lookup_id(&file, "nobody"), None);
-        fs::remove_dir_all(&dir).unwrap();
+        let ids = [
+            lookup_id(&file, "h2i"),
+            lookup_id(&file, "root"),
+            lookup_id(&file, "nobody"),
+        ];
+        fs::remove_file(&file).unwrap();
+        assert_eq!(ids, [Some(997), Some(0), None]);
     }
 }

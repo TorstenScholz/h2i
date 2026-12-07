@@ -6,6 +6,7 @@
 mod ccu;
 mod config;
 mod influx;
+mod rpc;
 mod setup;
 
 use std::path::{Path, PathBuf};
@@ -193,6 +194,29 @@ fn pull(cli: &Cli, dry_run: bool, verbose: bool) -> Result<()> {
     if lines.is_empty() {
         bail!("no values found – nothing written");
     }
+    let device_count = lines.len();
+
+    // The duty cycle is optional: a failing interface only causes a warning.
+    let mut interfaces = 0;
+    if cfg.ccu.duty_cycle {
+        for &port in &cfg.ccu.rpc_ports {
+            match rpc::fetch(&url, port, cfg.ccu.timeout) {
+                Ok(list) => {
+                    for i in &list {
+                        if let Some(l) = influx::interface_line(&cfg, i, timestamp) {
+                            lines.push(l);
+                            interfaces += 1;
+                        }
+                    }
+                }
+                Err(e) => eprintln!(
+                    "h2i: warning: duty cycle of {} not read: {}",
+                    rpc::interface_name(port),
+                    sanitize(&format!("{e:#}"))
+                ),
+            }
+        }
+    }
 
     let body = lines.join("\n");
     if dry_run {
@@ -201,10 +225,16 @@ fn pull(cli: &Cli, dry_run: bool, verbose: bool) -> Result<()> {
         influx::write(&cfg.influxdb, &body)?;
     }
     if verbose || dry_run {
+        let interfaces = if cfg.ccu.duty_cycle {
+            format!(", {interfaces} interfaces")
+        } else {
+            String::new()
+        };
         eprintln!(
-            "h2i: {} devices, {} values, {} ms{}",
-            lines.len(),
+            "h2i: {} devices, {} values{}, {} ms{}",
+            device_count,
             values,
+            interfaces,
             start.elapsed().as_millis(),
             if dry_run {
                 " (dry run, nothing written)"
@@ -287,6 +317,40 @@ fn get_devices(cli: &Cli, all: bool) -> Result<()> {
         }
     }
     eprintln!("{} devices on {}", devices.len(), ccu::redact_url(&url));
+
+    // Duty cycle of the radio interfaces; without a config the default ports.
+    let (enabled, ports) = match &cfg {
+        Some(c) => (c.ccu.duty_cycle, c.ccu.rpc_ports.clone()),
+        None => (true, config::DEFAULT_RPC_PORTS.to_vec()),
+    };
+    if enabled {
+        println!();
+        println!(
+            "{:<13} {:<26} {:<10} {:<10} DUTY_CYCLE",
+            "INTERFACE", "ADDRESS", "TYPE", "CONNECTED"
+        );
+        for port in ports {
+            match rpc::fetch(&url, port, timeout) {
+                Ok(list) => {
+                    for i in list {
+                        println!(
+                            "{:<13} {:<26} {:<10} {:<10} {}",
+                            sanitize(&i.interface),
+                            sanitize(&i.address),
+                            sanitize(&i.kind),
+                            i.connected.map_or("-", |c| if c { "yes" } else { "no" }),
+                            i.duty_cycle.map_or("-".to_string(), |d| format!("{d} %"))
+                        );
+                    }
+                }
+                Err(e) => eprintln!(
+                    "h2i: warning: duty cycle of {} not read: {}",
+                    rpc::interface_name(port),
+                    sanitize(&format!("{e:#}"))
+                ),
+            }
+        }
+    }
     Ok(())
 }
 

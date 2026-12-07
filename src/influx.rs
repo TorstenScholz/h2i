@@ -8,6 +8,7 @@ use anyhow::{bail, Context, Result};
 
 use crate::ccu::{self, Datapoint, Device};
 use crate::config::{Config, Influx, Kind, Mapping};
+use crate::rpc::Interface;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Value {
@@ -108,12 +109,54 @@ fn escape(s: &str, measurement: bool) -> String {
 }
 
 pub fn line(cfg: &Config, device: &Device, fields: &[(String, Value)], timestamp: u64) -> String {
-    let mut line = escape(&cfg.influxdb.measurement, true);
-    for (k, v) in tags(cfg, device) {
+    point(
+        &cfg.influxdb.measurement,
+        &tags(cfg, device),
+        fields,
+        timestamp,
+    )
+}
+
+/// Point of a radio interface: measurement `<measurement>_ccu`, tags ccu,
+/// interface, address and type, fields duty_cycle and connected.
+/// None if the interface reports neither value.
+pub fn interface_line(cfg: &Config, i: &Interface, timestamp: u64) -> Option<String> {
+    let mut fields = Vec::new();
+    if let Some(d) = i.duty_cycle {
+        fields.push(("duty_cycle".to_string(), Value::Int(d)));
+    }
+    if let Some(c) = i.connected {
+        fields.push(("connected".to_string(), Value::Int(i64::from(c))));
+    }
+    if fields.is_empty() {
+        return None;
+    }
+    let mut tags: Vec<(String, String)> = [
+        ("address", &i.address),
+        ("ccu", &cfg.ccu.name),
+        ("interface", &i.interface),
+        ("type", &i.kind),
+    ]
+    .into_iter()
+    .filter(|(_, v)| !v.is_empty())
+    .map(|(k, v)| (k.to_string(), v.clone()))
+    .collect();
+    tags.sort();
+    Some(point(&cfg.ccu_measurement(), &tags, &fields, timestamp))
+}
+
+fn point(
+    measurement: &str,
+    tags: &[(String, String)],
+    fields: &[(String, Value)],
+    timestamp: u64,
+) -> String {
+    let mut line = escape(measurement, true);
+    for (k, v) in tags {
         line.push(',');
-        line.push_str(&escape(&k, false));
+        line.push_str(&escape(k, false));
         line.push('=');
-        line.push_str(&escape(&v, false));
+        line.push_str(&escape(v, false));
     }
     line.push(' ');
     let fields: Vec<String> = fields
@@ -427,6 +470,57 @@ pub mod tests {
              lowbat=0i,temp=17.2,set_temp=12 1700000000"
         );
         assert_valid_line(&l, 6);
+    }
+
+    fn interface(address: &str, duty: Option<i64>, connected: Option<bool>) -> Interface {
+        Interface {
+            interface: "HmIP-RF".into(),
+            address: address.into(),
+            kind: "HMIP_CCU2".into(),
+            connected,
+            duty_cycle: duty,
+        }
+    }
+
+    #[test]
+    fn builds_interface_line() {
+        let cfg = config(&[]);
+        let l = interface_line(&cfg, &interface("3014F7", Some(11), Some(true)), 7).unwrap();
+        assert_eq!(
+            l,
+            "homematic_ccu,address=3014F7,ccu=ccu1,interface=HmIP-RF,type=HMIP_CCU2 \
+             duty_cycle=11i,connected=1i 7"
+        );
+        assert_valid_line(&l, 4);
+        let l = interface_line(&cfg, &interface("", None, Some(false)), 7).unwrap();
+        assert_eq!(
+            l,
+            "homematic_ccu,ccu=ccu1,interface=HmIP-RF,type=HMIP_CCU2 connected=0i 7"
+        );
+        assert!(interface_line(&cfg, &interface("a", None, None), 7).is_none());
+    }
+
+    #[test]
+    fn interface_measurement_follows_the_config() {
+        let cfg = config(&[("measurement = \"homematic\"", "measurement = \"hm x\"")]);
+        let l = interface_line(&cfg, &interface("a", Some(1), None), 7).unwrap();
+        assert!(l.starts_with("hm\\ x_ccu,"), "{l}");
+    }
+
+    #[test]
+    fn hostile_interface_data_cannot_break_the_line() {
+        let cfg = config(&[]);
+        for evil in [
+            "a b,c=d",
+            "trailing\\",
+            "x\nhomematic,device=fake temp=1 1",
+            "\u{1b}[31m",
+        ] {
+            let mut i = interface(evil, Some(5), Some(true));
+            i.kind = evil.into();
+            let l = interface_line(&cfg, &i, 1).unwrap();
+            assert_valid_line(&l, 4);
+        }
     }
 
     #[test]

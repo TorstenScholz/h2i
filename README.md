@@ -64,7 +64,7 @@ The config file is TOML. The setup writes a commented default; the main sections
 
 | Section | Purpose |
 |---|---|
-| `[ccu]` | `url` of statelist.cgi, `name` (stored as tag `ccu`), `timeout` |
+| `[ccu]` | `url` of statelist.cgi, `name` (stored as tag `ccu`), `timeout`, `duty_cycle` (true/false), `rpc_ports` (default `[2001, 2010]`) |
 | `[influxdb]` | `version` 1, 2 or 3, `url`, `measurement`; v1: `database`, `retention_policy`, `username`, `password`; v2: `org`, `bucket`, `token`; v3: `database`, `token` |
 | `[tags]` | `pattern`: regular expression on the device name, named groups become tags |
 | `[datapoints]` | CCU datapoint type → InfluxDB field and type, e.g. `ACTUAL_TEMPERATURE = { field = "temp", type = "float" }` |
@@ -97,6 +97,15 @@ One point per device and run:
 homematic,ccu=ccu1,device=HKT-1OG-Office,floor=1OG,kind=HKT,room=Office,serial=LEQ1200379 unreach=0i,lowbat=0i,battery_v=2.7,valve=0,temp=17.1,set_temp=12 1796499210
 </pre>
 
+### Duty cycle
+Radio devices may only transmit for a limited share of time. With `duty_cycle = true` in `[ccu]` (default in new configs) h2i also asks the interface processes of the CCU via XML-RPC (`listBidcosInterfaces`, port 2001 for BidCos-RF and 2010 for HmIP-RF) and writes one point per radio interface into the measurement `<measurement>_ccu`:
+<pre>
+homematic_ccu,address=NEQ0230214,ccu=ccu1,interface=BidCos-RF,type=CCU2 duty_cycle=10i,connected=1i 1796499210
+</pre>
+`duty_cycle` is the used share of the allowed transmission time in percent; at 100 % the CCU stops sending. If an interface cannot be read, h2i logs a warning and still writes the device values. `rpc_ports` lists the ports to ask; remove the one your CCU does not have. A CCU without HmIP only needs `[2001]`. `h2i --get-devices` also shows the duty cycle.
+
+Devices report whether they have reached their own limit in the datapoint `DUTYCYCLE` (BidCos) or `DUTY_CYCLE` (HmIP), written as field `duty_cycle_limit` (0 or 1).
+
 Setting up the database for InfluxDB 1.x (2.x: create a bucket, 3.x: created automatically):
 
 `curl --user admin:password -XPOST 'http://localhost:8086/query' --data-urlencode 'q=CREATE DATABASE "homematic"'`
@@ -122,7 +131,7 @@ The binary is `target/x86_64-unknown-linux-musl/release/h2i`. Pushing a tag `v*`
 
 ## Security
 * Data from the CCU is treated as untrusted: device names are escaped for line protocol (including backslashes and control characters), written into the config only as escaped TOML strings, and printed to terminal and log without control characters.
-* The XML parser does not resolve external entities or DTD entities (no XXE, no entity expansion). Downloads are limited to 64 MiB, all requests have a timeout.
+* The XML parser does not resolve external entities or DTD entities (no XXE, no entity expansion). Downloads are limited to 64 MiB (XML-RPC: 1 MiB), all requests have a timeout, and cut-off answers are rejected.
 * Credentials are only sent in the `Authorization` header, never in the URL. URLs in messages are shown without user name and password. Writes to InfluxDB do not follow redirects.
 * The config is created with mode 640 (`root:h2i`); h2i warns if a config with credentials is readable by all users.
 * The cron job runs as the unprivileged system user `h2i`.
@@ -135,6 +144,12 @@ The binary is `target/x86_64-unknown-linux-musl/release/h2i`. Pushing a tag `v*`
 * Settings move from the script into `/etc/h2i/h2i.toml`.
 
 ## Changelog
+2.1.0
+* Duty cycle of the radio interfaces via XML-RPC (`duty_cycle`, `rpc_ports` in `[ccu]`), written to the measurement `<measurement>_ccu` and shown by `get-devices`.
+* New default datapoints `DUTYCYCLE` and `DUTY_CYCLE` (field `duty_cycle_limit`).
+* Fix: a cut-off state list is now an error; before, the missing devices were only reported one by one as "not found".
+* Configs of 2.0.x keep working unchanged (duty cycle off). To enable it, add `duty_cycle = true` under `[ccu]` and the two datapoint lines under `[datapoints]`.
+
 2.0.0
 * Rewrite in Rust: a single static binary, no xmllint/curl/awk/sed needed.
 * The state list is parsed once per run (1.x started xmllint about eight times per value).

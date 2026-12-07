@@ -95,7 +95,7 @@ pub fn fetch(url: &str, timeout: u64) -> Result<Vec<Device>> {
 }
 
 /// The CCU delivers ISO-8859-1. Latin-1 maps byte for byte onto Unicode.
-fn decode(buf: &[u8]) -> String {
+pub fn decode(buf: &[u8]) -> String {
     let head = String::from_utf8_lossy(&buf[..buf.len().min(200)]).to_ascii_lowercase();
     if head.contains("iso-8859-1") || head.contains("latin1") {
         buf.iter().map(|&b| b as char).collect()
@@ -111,12 +111,18 @@ pub fn parse(xml: &str) -> Result<Vec<Device>> {
     let mut devices = Vec::new();
     let mut current: Option<Device> = None;
     let mut saw_root = false;
+    // quick-xml does not complain about unclosed elements at the end of the
+    // input, so a cut-off answer would silently lose devices.
+    let mut complete = false;
 
     loop {
         match reader.read_event()? {
-            Event::Start(ref e) | Event::Empty(ref e) if e.name().as_ref() == "stateList" => {
+            Event::Start(ref e) if e.name().as_ref() == "stateList" => saw_root = true,
+            Event::Empty(ref e) if e.name().as_ref() == "stateList" => {
                 saw_root = true;
+                complete = true;
             }
+            Event::End(ref e) if e.name().as_ref() == "stateList" => complete = true,
             Event::Start(ref e) if e.name().as_ref() == "device" => {
                 if let Some(device) = current.take() {
                     devices.push(device);
@@ -142,6 +148,9 @@ pub fn parse(xml: &str) -> Result<Vec<Device>> {
     }
     if !saw_root {
         anyhow::bail!("element <stateList> missing (is the XML-API add-on installed?)");
+    }
+    if !complete {
+        anyhow::bail!("state list is incomplete (</stateList> missing)");
     }
     Ok(devices)
 }
@@ -235,6 +244,14 @@ mod tests {
         assert!(parse("").is_err());
         assert!(parse("<html><body>Login</body></html>").is_err());
         assert!(parse("not xml at all").is_err());
+    }
+
+    #[test]
+    fn rejects_cut_off_state_lists() {
+        let cut = &XML[..XML.find("<device name='Empty'").unwrap()];
+        let err = format!("{:#}", parse(cut).unwrap_err());
+        assert!(err.contains("incomplete"), "{err}");
+        assert!(parse("<stateList><device name='a' ise_id='1'>").is_err());
     }
 
     #[test]

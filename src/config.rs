@@ -35,6 +35,12 @@ pub struct Ccu {
     pub name: String,
     #[serde(default = "default_timeout")]
     pub timeout: u64,
+    /// Also read the duty cycle of the radio interfaces via XML-RPC.
+    #[serde(default)]
+    pub duty_cycle: bool,
+    /// XML-RPC ports of the interface processes (2001 = BidCos-RF, 2010 = HmIP-RF).
+    #[serde(default = "default_rpc_ports")]
+    pub rpc_ports: Vec<u16>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -119,12 +125,14 @@ pub const DEFAULT_DATAPOINTS: &[(&str, &str, Kind)] = &[
     ("HUMIDITY", "humidity", Kind::Float),
     ("VALVE_STATE", "valve", Kind::Float),
     ("LEVEL", "level", Kind::Float),
-    // Battery and reachability
+    // Battery, reachability, duty cycle limit of the device
     ("BATTERY_STATE", "battery_v", Kind::Float),
     ("OPERATING_VOLTAGE", "battery_v", Kind::Float),
     ("LOWBAT", "lowbat", Kind::Int),
     ("LOW_BAT", "lowbat", Kind::Int),
     ("UNREACH", "unreach", Kind::Int),
+    ("DUTYCYCLE", "duty_cycle_limit", Kind::Int),
+    ("DUTY_CYCLE", "duty_cycle_limit", Kind::Int),
     // Switches, contacts
     ("STATE", "state", Kind::Int),
     // Energy meters
@@ -164,6 +172,12 @@ pub fn default_datapoints() -> BTreeMap<String, Mapping> {
         .collect()
 }
 
+/// XML-RPC ports read for the duty cycle: BidCos-RF and HmIP-RF.
+pub const DEFAULT_RPC_PORTS: &[u16] = &[2001, 2010];
+
+fn default_rpc_ports() -> Vec<u16> {
+    DEFAULT_RPC_PORTS.to_vec()
+}
 fn default_ccu_name() -> String {
     "ccu1".into()
 }
@@ -243,6 +257,18 @@ impl Config {
                 bail!("[{section}] timeout must be between 1 and {MAX_TIMEOUT} seconds");
             }
         }
+        if self.ccu.duty_cycle {
+            let ports = &self.ccu.rpc_ports;
+            if ports.is_empty() {
+                bail!("[ccu] rpc_ports must not be empty when duty_cycle = true");
+            }
+            if ports.contains(&0) {
+                bail!("[ccu] rpc_ports: 0 is not a valid port");
+            }
+            if (1..ports.len()).any(|n| ports[n..].contains(&ports[n - 1])) {
+                bail!("[ccu] rpc_ports contains a port twice");
+            }
+        }
         let i = &self.influxdb;
         match i.version {
             1 => {
@@ -285,6 +311,11 @@ impl Config {
             self.tag_regex = Some(re);
         }
         Ok(())
+    }
+
+    /// Measurement for the radio interfaces of the CCU.
+    pub fn ccu_measurement(&self) -> String {
+        format!("{}_ccu", self.influxdb.measurement)
     }
 
     /// True if the config contains a password, token or CCU credentials.
@@ -453,11 +484,62 @@ mod tests {
     }
 
     #[test]
+    fn duty_cycle_settings() {
+        let cfg = Config::parse(&template()).unwrap();
+        assert!(
+            cfg.ccu.duty_cycle,
+            "the generated config reads the duty cycle"
+        );
+        assert_eq!(cfg.ccu.rpc_ports, vec![2001, 2010]);
+        assert_eq!(cfg.ccu_measurement(), "homematic_ccu");
+
+        // Configs of 2.0.x have neither key: no duty cycle, default ports.
+        let old = template()
+            .replace("duty_cycle = true\n", "")
+            .replace("rpc_ports = [2001, 2010]\n", "");
+        let cfg = Config::parse(&old).unwrap();
+        assert!(!cfg.ccu.duty_cycle);
+        assert_eq!(cfg.ccu.rpc_ports, DEFAULT_RPC_PORTS);
+
+        let ports = |p: &str| template().replace("rpc_ports = [2001, 2010]", p);
+        assert!(Config::parse(&ports("rpc_ports = [2010]")).is_ok());
+        for bad in [
+            "rpc_ports = []",
+            "rpc_ports = [0]",
+            "rpc_ports = [2001, 2010, 2001]",
+            "rpc_ports = [70000]",
+            "rpc_ports = [\"2001\"]",
+        ] {
+            assert!(Config::parse(&ports(bad)).is_err(), "{bad}");
+        }
+        // Without duty_cycle the ports are not used, an empty list is fine.
+        let t = ports("rpc_ports = []").replace("duty_cycle = true", "duty_cycle = false");
+        assert!(Config::parse(&t).is_ok());
+    }
+
+    #[test]
+    fn maps_device_duty_cycle_flags() {
+        let cfg = Config::parse(&template()).unwrap();
+        assert_eq!(cfg.datapoints["DUTYCYCLE"].field(), "duty_cycle_limit");
+        assert_eq!(cfg.datapoints["DUTY_CYCLE"].field(), "duty_cycle_limit");
+        assert_eq!(cfg.datapoints["DUTY_CYCLE"].kind(), Some(Kind::Int));
+    }
+
+    /// Temporary directory, removed on drop, also when an assertion fails.
+    struct TempDir(std::path::PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
     fn warns_about_world_readable_secrets() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("h2i-perm-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("h2i.toml");
+        let dir = TempDir(std::env::temp_dir().join(format!("h2i-perm-{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("h2i.toml");
         let text = template()
             .replace("# password = \"\"", "password = \"pw\"")
             .replace("# username = \"h2i\"", "username = \"h2i\"");
@@ -472,6 +554,5 @@ mod tests {
         let plain = Config::parse(&template()).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(permission_warning(&path, &plain).is_none());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
